@@ -22,7 +22,7 @@ def node_has_attr(node: NodeProto, attr: str) -> bool:
 def transform_matmul(model: ModelWrapper, node) -> bool:
     """
     First checks that the MatMul node has two QTensors as inputs and is followed by
-    an Add node and an (optional) activation (ReLU) node.
+    either: 1. Add node and an (optional) activation ReLU node, or 2. A direct ReLU.
     """
     model_changed = False
     b_err_str = (
@@ -52,38 +52,39 @@ def transform_matmul(model: ModelWrapper, node) -> bool:
     if len(suc) != 1:
         logging.warning(f"{b_err_str} Because it does not have exactly 1 output.")
         return False
-    if suc[0].op_type != "Add":
+
+    add_node = None
+    bias_node = None 
+    output_node = model.find_direct_successors(suc[0])
+    if suc[0].op_type == "Add":
+        add_node = suc[0]
+        if add_node.input != 2:
+            logging.warning(
+                f"{b_err_str} Because Add node has {len(suc[0].input)} instead of 2 inputs."
+            )
+            return False
+
+        temp_inp_0 = model.find_producer(add_node.input[0])
+        temp_inp_1 = model.find_producer(add_node.input[1])
+        bias_node = temp_inp_0 if temp_inp_0.op_type == "QTensor" else temp_inp_1
+
+    assert output_node is not None
+    if len(output_node) != 1:
         logging.warning(
-            f"{b_err_str} Because successor of matmul is not Add, but {suc[0].op_type}."
+            f"{b_err_str} Successor of matmul has {len(output_node)} succesors, not 1."
         )
         return False
-    if len(suc[0].input) != 2:
-        logging.warning(
-            f"{b_err_str} Because Add node has {len(suc[0].input)} instead of 2 inputs."
-        )
-        return False
-    add_node = suc[0]
-    temp_inp_0 = model.find_producer(add_node.input[0])
-    temp_inp_1 = model.find_producer(add_node.input[1])
-    bias_node = temp_inp_0 if temp_inp_0.op_type == "QTensor" else temp_inp_1
-    sucsuc = model.find_direct_successors(add_node)
-    assert sucsuc is not None
-    if len(sucsuc) != 1:
-        logging.warning(
-            f"{b_err_str} Successor of matmul has {len(sucsuc)} succesors, not 1."
-        )
-        return False
-    if not sucsuc[0].op_type in ("Relu", "QTensor"):
+    if not output_node[0].op_type in ("Relu", "QTensor"):
         logging.warning(
             (
                 f"{b_err_str} Because successor succesor is neither an activation nor"
-                f"QTensor, but {sucsuc.op_type}."
+                f"QTensor, but {output_node.op_type}."
             )
         )
         return False
-    if sucsuc[0].op_type in ("Relu"):
+    if output_node[0].op_type == "Relu":
         activation = lbir.Activation.RELU
-        sucsucsuc = model.find_direct_successors(sucsuc[0])
+        sucsucsuc = model.find_direct_successors(output_node[0])
         if len(sucsucsuc) != 1:
             logging.warning(
                 f"{b_err_str} Successor of activation node has no output node."
@@ -95,20 +96,23 @@ def transform_matmul(model: ModelWrapper, node) -> bool:
             )
             return False
         output_node = sucsucsuc[0]
-        activation_node = sucsuc[0]
+        activation_node = output_node[0]
     else:
-        assert sucsuc[0].op_type == "QTensor"
-        output_node = sucsuc[0]
+        assert output_node[0].op_type == "QTensor"
+        output_node = output_node[0]
         activation_node = None
         if onnx.helper.get_node_attr_value(output_node, "quantization") == b"BINARY":
             activation = lbir.Activation.BINARY_SIGN
         else:
             activation = lbir.Activation.NO_ACTIVATION
 
-    thresh = QTensor.FromString(onnx.helper.get_node_attr_value(bias_node, "qtensor"))
-    new_vals = (-np.array(thresh.values)).tolist()  # Threshold is oposite of bias
-    del thresh.values[:]
-    thresh.values.extend(new_vals)
+    thresh = None
+    if bias_node:
+        thresh = QTensor.FromString(onnx.helper.get_node_attr_value(bias_node, "qtensor"))
+        new_vals = (-np.array(thresh.values)).tolist()  # Threshold is oposite of bias
+        del thresh.values[:]
+        thresh.values.extend(new_vals)
+
     densecfg = DenseConfig(
         thresh=thresh,
         kernel=QTensor.FromString(
@@ -121,7 +125,8 @@ def transform_matmul(model: ModelWrapper, node) -> bool:
         activation=activation,
     )
     for n in (node, weights_node, bias_node, add_node):
-        model.graph.node.remove(n)
+        if n:
+            model.graph.node.remove(n)
     if input_node.op_type == "QTensor":
         model.graph.node.remove(input_node)
     if activation_node is not None:
